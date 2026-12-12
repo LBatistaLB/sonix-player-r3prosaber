@@ -37,8 +37,12 @@ jobs:
           # Forca a checagem de compatibilidade para glibc 2.16 (o valor padrao do projeto e 2.22)
           sed -i "s/MAX_GLIBC_VERSION = 2\\.22/MAX_GLIBC_VERSION = 2.16/g" Makefile
           sed -i "s/MAX_GLIBC_VERSION=2\\.22/MAX_GLIBC_VERSION=2.16/g" Makefile
+          # wavpack 5.6.0: o tarball .tar.bz2 nao existe mais nas URLs; usar .tar.xz
+          sed -i '/^WAVPACK_TARBALL/s/\.tar\.bz2/.tar.xz/' Makefile
           echo "== linha MAX_GLIBC_VERSION no Makefile =="
           grep -n "MAX_GLIBC_VERSION" Makefile | head -20 || true
+          echo "== linha WAVPACK_TARBALL no Makefile =="
+          grep -n "WAVPACK_TARBALL" Makefile | head -10 || true
           # Compila toolchain + libs + sonix
           make target V=1 -j2
 
@@ -54,6 +58,8 @@ jobs:
             echo "== tail de $LOG =="
             tail -n 200 "$LOG"
           fi
+          echo "== tail do log principal do step (se houver) =="
+          # mostra tambem ultimas linhas do make no proprio output ja capturado pelo runner
 
       - name: Enviar logs (falha)
         if: failure()
