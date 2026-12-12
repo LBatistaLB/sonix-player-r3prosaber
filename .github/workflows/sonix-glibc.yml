@@ -41,6 +41,12 @@ jobs:
           set -euo pipefail
           # wavpack 5.6.0: o .tar.bz2 saiu do ar, usar .tar.xz
           sed -i '/^WAVPACK_TARBALL/s/\.tar\.bz2/.tar.xz/' Makefile
+          # clock_gettime: na glibc 2.16 do aparelho ele fica na librt (GLIBC_2.2),
+          # e não na libc (GLIBC_2.17, que não existe lá). Fixar a versão antiga e ligar a librt.
+          sed -i '/^__asm__(".symver log2,log2@GLIBC_2.2");$/a __asm__(".symver clock_gettime,clock_gettime@GLIBC_2.2");' src/system/core/glibc_compat.h
+          sed -i '/^TARGET_LDFLAGS/s/-lasound/-lasound -lrt/' Makefile
+          grep -n 'clock_gettime' src/system/core/glibc_compat.h
+          grep -n '^TARGET_LDFLAGS' Makefile
           make target V=1 -j2
 
       - name: Analisar contra a glibc 2.16
@@ -58,9 +64,12 @@ jobs:
             else
               ls -lh "$BIN"; file "$BIN"
               echo
+              BAD=$("$RE" --dyn-syms -W "$BIN" | awk '{ for (i=1;i<=NF;i++) if (match($i,/@GLIBC_[0-9.]+$/)) { ver=substr($i,RSTART+7); split(ver,v,"."); if (v[1]>2 || (v[1]==2 && v[2]>16)) print "  " $i } }' | sort -u)
+              if [ -z "$BAD" ]; then echo "**APROVADO: nenhuma função acima da glibc 2.16.**"; else echo "**REPROVADO: ainda há funções que o aparelho não tem.**"; fi
+              echo
               echo "### Funções acima da glibc 2.16 (lista vazia = compatível)"
               echo '```'
-              "$RE" --dyn-syms -W "$BIN" | awk '{ for (i=1;i<=NF;i++) if (match($i,/@GLIBC_[0-9.]+$/)) { ver=substr($i,RSTART+7); split(ver,v,"."); if (v[1]>2 || (v[1]==2 && v[2]>16)) print "  " $i } }' | sort -u
+              echo "$BAD"
               echo '```'
               echo
               echo "### Todas as versões de glibc usadas"
