@@ -1,88 +1,96 @@
 name: Sonix - teste de compatibilidade glibc 2.16
 
-# Só análise: compila o Sonix sem mudanças, com o limite da glibc trocado
-# de 2.22 para 2.16, e mostra quais funções o aparelho não teria.
-# Nada é gravado em nenhum aparelho.
-
 on:
   workflow_dispatch:
 
 jobs:
-  analise:
+  glibc-check:
     runs-on: ubuntu-22.04
-    timeout-minutes: 360
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - name: Instalar dependências
+      - name: Dependencias do host
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential git pkg-config wget texinfo bison flex \
-            gawk rsync python3 xz-utils bzip2 patch m4 \
-            libtool libtool-bin automake autoconf \
-            libgmp-dev libmpfr-dev libmpc-dev \
-            libsdl2-dev libfreetype-dev libopusfile-dev libwavpack-dev libasound2-dev
+          sudo apt-get install -y \
+            build-essential git wget curl pkg-config \
+            autoconf automake libtool libtool-bin \
+            gettext bison flex texinfo gawk rsync python3 xz-utils bzip2 patch m4 \
+            libgmp-dev libmpfr-dev libmpc-dev zlib1g-dev libncurses5-dev file zip unzip
 
-      - name: Restaurar cache da toolchain
-        id: cache
-        uses: actions/cache/restore@v4
+      - name: Cache da toolchain
+        uses: actions/cache@v4
         with:
           path: |
             sonix-player/rockbox-toolchain
-            sonix-player/freetype-target
-            sonix-player/audio-target
-          key: toolchain-${{ hashFiles('sonix-player/rockboxdev/**') }}
+            sonix-player/tmp
+          key: sonix-toolchain-${{ runner.os }}-${{ hashFiles('sonix-player/Makefile', 'sonix-player/rockboxdev/**') }}
+          restore-keys: |
+            sonix-toolchain-${{ runner.os }}-
 
-      - name: Trocar o limite para glibc 2.16
-        working-directory: sonix-player
-        run: |
-          sed -i 's/^DEVICE_GLIBC_MINOR = .*/DEVICE_GLIBC_MINOR = 16/' Makefile
-          grep -n 'DEVICE_GLIBC_M' Makefile
-
-      - name: Compilar
-        working-directory: sonix-player
+      - name: Build (target sonix) com limite glibc 2.16
+        working-directory: ${{ github.workspace }}/sonix-player
         shell: bash
         run: |
-          set +e
-          make target -j"$(nproc)" 2>&1 | tee ../build.log
-          echo "make terminou com código ${PIPESTATUS[0]}"
-          exit 0
+          set -euo pipefail
+          # Forca a checagem de compatibilidade para glibc 2.16 (o valor padrao do projeto e 2.22)
+          sed -i "s/MAX_GLIBC_VERSION = 2\\.22/MAX_GLIBC_VERSION = 2.16/g" Makefile
+          sed -i "s/MAX_GLIBC_VERSION=2\\.22/MAX_GLIBC_VERSION=2.16/g" Makefile
+          echo "== linha MAX_GLIBC_VERSION no Makefile =="
+          grep -n "MAX_GLIBC_VERSION" Makefile | head -20 || true
+          # Compila toolchain + libs + sonix
+          make target V=1 -j2
 
-      - name: Salvar cache da toolchain
-        if: always() && steps.cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            sonix-player/rockbox-toolchain
-            sonix-player/freetype-target
-            sonix-player/audio-target
-          key: ${{ steps.cache.outputs.cache-primary-key }}
-
-      - name: Resumo
-        if: always()
+      - name: Mostrar logs em caso de falha
+        if: failure()
+        working-directory: ${{ github.workspace }}/sonix-player
         shell: bash
         run: |
-          {
-            echo "## Resultado da análise (glibc 2.16)"
-            echo
-            if grep -q "these want more" build.log; then
-              echo "O binário pede funções que o aparelho não tem:"
-              echo '```'
-              sed -n '/these want more/,/^$/p' build.log
-              echo '```'
-            elif grep -q "no symbol beyond" build.log; then
-              echo "Nenhuma função acima da glibc 2.16: compatível."
-            else
-              echo "A compilação não chegou à verificação. Últimas linhas do log:"
-              echo '```'
-              tail -n 60 build.log
-              echo '```'
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
+          echo "== ultimos logs de build =="
+          ls -1t tmp/rbdev-build/build-*.log 2>/dev/null | head -10 || true
+          LOG=$(ls -1t tmp/rbdev-build/build-*.log 2>/dev/null | head -1 || true)
+          if [ -n "$LOG" ]; then
+            echo "== tail de $LOG =="
+            tail -n 200 "$LOG"
+          fi
 
-      - name: Guardar o log completo
-        if: always()
+      - name: Enviar logs (falha)
+        if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: build-log
-          path: build.log
+          name: build-logs
+          path: |
+            sonix-player/tmp/rbdev-build/build-*.log
+          if-no-files-found: ignore
+
+      - name: Verificacao de simbolos glibc
+        if: success()
+        working-directory: ${{ github.workspace }}/sonix-player
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "## Resultado da compatibilidade glibc (limite 2.16)" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Binario:" >> "$GITHUB_STEP_SUMMARY"
+          ls -lh sonix-player/sonix || true
+          file sonix-player/sonix || true
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Simbolos acima de 2.16 (se vazio, passou)" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          # Lista simbolos versionados acima do limite
+          (readelf -W --dyn-syms sonix-player/sonix | awk '{print $NF}' | grep '@GLIBC_' | sed 's/.*@GLIBC_//' | sort -V -u | awk -v max=2.16 '$1>max {print}') >> "$GITHUB_STEP_SUMMARY" || true
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Todas as versoes GLIBC usadas" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          (readelf -W --dyn-syms sonix-player/sonix | awk '{print $NF}' | grep '@GLIBC_' | sed 's/.*@GLIBC_//' | sort -V -u) >> "$GITHUB_STEP_SUMMARY" || true
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Salvar binario (se compilou)
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sonix-bin-glibc216-test
+          path: sonix-player/sonix-player/sonix
+          if-no-files-found: warn
