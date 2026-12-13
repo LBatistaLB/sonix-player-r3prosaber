@@ -1,6 +1,6 @@
-name: Sonix - teste de compatibilidade glibc 2.16
+name: Sonix - build para o R3 Pro Saber (glibc 2.16)
 
-# Só análise. Compila o Sonix como o projeto faz (limite 2.22, para o binário
+# Compila o Sonix com as adaptacoes para o R3 Pro Saber (limite 2.22, para o binário
 # sobreviver) e depois confere, com a ferramenta da própria toolchain, quais
 # funções passam da glibc 2.16 do R3 Pro Saber. Nada é gravado em aparelho.
 
@@ -47,6 +47,16 @@ jobs:
           sed -i '/^TARGET_LDFLAGS/s/-lasound/-lasound -lrt/' Makefile
           grep -n 'clock_gettime' src/system/core/glibc_compat.h
           grep -n '^TARGET_LDFLAGS' Makefile
+          # ---- adaptacao ao R3 Pro Saber (primeira versao) ----
+          # botoes: neste kernel os dispositivos se chamam "gpio-keys" e "adc_key"
+          sed -i 's/{"md-gpio-keys", "jz adc keyboard"}/{"md-gpio-keys", "jz adc keyboard", "gpio-keys", "adc_key"}/' src/system/device/system.c
+          sed -i 's/#define KEYS_NAME "md-gpio-keys"/#define KEYS_NAME "gpio-keys"/' src/system/device/chargescreen.c
+          # brilho: aqui o backlight se chama pwm-backlight.0
+          sed -i 's#backlight_pwm0#pwm-backlight.0#g' src/main.c src/system/device/chargescreen.c
+          grep -q '"gpio-keys", "adc_key"' src/system/device/system.c
+          grep -q 'KEYS_NAME "gpio-keys"' src/system/device/chargescreen.c
+          grep -q 'pwm-backlight.0/brightness' src/main.c
+          echo "adaptacoes aplicadas"
           make target V=1 -j2
 
       - name: Analisar contra a glibc 2.16
