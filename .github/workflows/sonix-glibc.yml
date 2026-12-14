@@ -65,7 +65,8 @@ jobs:
           s=open(p).read()
           anchor='static lv_display_t *init_target_display(void) {'
           call_old='\t\tlv_linux_fbdev_set_file(disp, "/dev/fb0");\n'
-          assert s.count(anchor)==1 and s.count(call_old)==1, 'ancoras nao encontradas'
+          touch_old='\t\ttune_pointer(touch);\n'
+          assert s.count(anchor)==1 and s.count(call_old)==1 and s.count(touch_old)==1, 'ancoras nao encontradas'
           code=r'''// R3 Pro Saber: o painel so mostra o quadro novo quando o driver de video recebe
           // FBIOPAN_DISPLAY (o player original faz isso a cada quadro). O driver fbdev
           // simples do LVGL so escreve na memoria de video; aqui avisamos o driver depois
@@ -73,6 +74,8 @@ jobs:
           static int pan_fd = -1;
           static struct fb_var_screeninfo pan_var;
           static bool pan_dirty;
+          static lv_display_t *pan_disp;
+          static bool soft_rot;
 
           static void pan_flush_cb(lv_event_t *e) {
           	(void)e;
@@ -89,7 +92,24 @@ jobs:
           	ioctl(pan_fd, FBIOPAN_DISPLAY, &pan_var);
           }
 
+          // O painel do R3 Pro Saber entrega o toque na orientacao do vidro. Com a tela girada
+          // por software o LVGL gira o ponto do toque junto, entao desfazemos antes a inversao.
+          static void pan_touch_fix(lv_indev_t *touch) {
+          	if (!soft_rot || !pan_disp) {
+          		return;
+          	}
+          	int w = (int)lv_display_get_horizontal_resolution(pan_disp);
+          	int h = (int)lv_display_get_vertical_resolution(pan_disp);
+          	lv_evdev_set_calibration(touch, w - 1, h - 1, 0, 0);
+          }
+
           static void pan_init(lv_display_t *disp) {
+          	pan_disp = disp;
+          	if (getenv("SONIX_ROTATE180")) {
+          		lv_display_set_rotation(disp, LV_DISPLAY_ROTATION_180);
+          		soft_rot = true;
+          		printf("fb: software rotation 180 on\n");
+          	}
           	pan_fd = open("/dev/fb0", O_RDWR);
           	if (pan_fd < 0) {
           		perror("fb: pan: /dev/fb0");
@@ -113,11 +133,17 @@ jobs:
           '''
           s=s.replace(anchor,code+anchor)
           s=s.replace(call_old,call_old+'\t\tpan_init(disp);\n')
+          s=s.replace(touch_old,touch_old+'\t\tpan_touch_fix(touch);\n')
           open(p,'w').write(s)
           print('patch do framebuffer aplicado')
           PYEOF
           grep -q 'pan_init(disp);' src/main.c
           grep -q 'FBIOPAN_DISPLAY, &pan_var' src/main.c
+          # ---- PROTECAO: aqui a /dev/mtd5 e a particao "data" (UBI). O Sonix grava um marcador de tema nela; desligamos isso ----
+          sed -i 's#"/dev/mtd5"#"/dev/mtd5-off"#' src/system/device/bootlogo.c
+          grep -q 'MTD_DEVICE "/dev/mtd5-off"' src/system/device/bootlogo.c
+          ! grep -rn '"/dev/mtd5"' src --include=*.c --include=*.h
+          grep -q 'SONIX_ROTATE180' src/main.c
           echo "adaptacoes aplicadas"
           make target V=1 -j2
 
