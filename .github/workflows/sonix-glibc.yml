@@ -56,6 +56,68 @@ jobs:
           grep -q '"gpio-keys", "adc_key"' src/system/device/system.c
           grep -q 'KEYS_NAME "gpio-keys"' src/system/device/chargescreen.c
           grep -q 'pwm-backlight.0/brightness' src/main.c
+          # ---- tela: avisar o driver de video depois de cada atualizacao (o painel so atualiza com FBIOPAN_DISPLAY) ----
+          python3 - <<'PYEOF'
+          # Adaptacao do Sonix ao painel do R3 Pro Saber: avisa o driver de video (FBIOPAN_DISPLAY)
+          # depois de cada atualizacao da tela quando o Sonix cai no driver fbdev simples.
+          import re,sys
+          p='src/main.c'
+          s=open(p).read()
+          anchor='static lv_display_t *init_target_display(void) {'
+          call_old='\t\tlv_linux_fbdev_set_file(disp, "/dev/fb0");\n'
+          assert s.count(anchor)==1 and s.count(call_old)==1, 'ancoras nao encontradas'
+          code=r'''// R3 Pro Saber: o painel so mostra o quadro novo quando o driver de video recebe
+          // FBIOPAN_DISPLAY (o player original faz isso a cada quadro). O driver fbdev
+          // simples do LVGL so escreve na memoria de video; aqui avisamos o driver depois
+          // de cada atualizacao que desenhou alguma coisa.
+          static int pan_fd = -1;
+          static struct fb_var_screeninfo pan_var;
+          static bool pan_dirty;
+
+          static void pan_flush_cb(lv_event_t *e) {
+          	(void)e;
+          	pan_dirty = true;
+          }
+
+          static void pan_refr_cb(lv_event_t *e) {
+          	(void)e;
+          	if (pan_fd < 0 || !pan_dirty) {
+          		return;
+          	}
+          	pan_dirty = false;
+          	pan_var.yoffset = 0;
+          	ioctl(pan_fd, FBIOPAN_DISPLAY, &pan_var);
+          }
+
+          static void pan_init(lv_display_t *disp) {
+          	pan_fd = open("/dev/fb0", O_RDWR);
+          	if (pan_fd < 0) {
+          		perror("fb: pan: /dev/fb0");
+          		return;
+          	}
+          	if (ioctl(pan_fd, FBIOGET_VSCREENINFO, &pan_var) < 0) {
+          		perror("fb: pan: FBIOGET_VSCREENINFO");
+          		close(pan_fd);
+          		pan_fd = -1;
+          		return;
+          	}
+          	pan_var.yoffset = 0;
+          	if (ioctl(pan_fd, FBIOPAN_DISPLAY, &pan_var) < 0) {
+          		perror("fb: pan: FBIOPAN_DISPLAY");
+          	}
+          	lv_display_add_event_cb(disp, pan_flush_cb, LV_EVENT_FLUSH_FINISH, NULL);
+          	lv_display_add_event_cb(disp, pan_refr_cb, LV_EVENT_REFR_READY, NULL);
+          	printf("fb: plain driver, panning after every refresh\n");
+          }
+
+          '''
+          s=s.replace(anchor,code+anchor)
+          s=s.replace(call_old,call_old+'\t\tpan_init(disp);\n')
+          open(p,'w').write(s)
+          print('patch do framebuffer aplicado')
+          PYEOF
+          grep -q 'pan_init(disp);' src/main.c
+          grep -q 'FBIOPAN_DISPLAY, &pan_var' src/main.c
           echo "adaptacoes aplicadas"
           make target V=1 -j2
 
