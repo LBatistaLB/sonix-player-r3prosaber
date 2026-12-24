@@ -1,0 +1,86 @@
+# env v9 - Sonix no R3 Pro Saber: tela reduzida rapida + correcao/log do toque + coleta de audio (so leitura).
+# Este arquivo e carregado como shell pelo sonix_run.sh (sem regravar o firmware).
+SONIX_LOG=$DIR/sonix.log     # log proprio do Sonix, gravado linha a linha
+
+# --- PROTECAO: neste aparelho a /dev/mtd5 e a particao "data" (volume UBI com o /data).
+# O Sonix ja esta com /dev/mtd5 desligado no codigo; isto e uma segunda camada de protecao.
+for n in /dev/mtd5 /dev/mtd5ro; do
+	[ -e "$n" ] && mv "$n" "$n.sonix_off" && echo "protecao: $n desligado" >> "$LOG"
+done
+
+# --- tela: logica 480x640 reduzida para 360x480, girada 180 graus ---
+if grep -q SONIX_LOGICAL "$RUN" 2>/dev/null; then
+	SONIX_PANEL=480x640
+	SONIX_LOGICAL=480x640
+	SONIX_ROTATE180=1
+	echo "tela: logica 480x640, reduzida para o painel e girada 180" >> "$LOG"
+else
+	SONIX_PANEL=360x480
+	unset SONIX_LOGICAL SONIX_ROTATE180
+	echo "AVISO: sonix_player antigo (sem a correcao da tela); a tela pode nao atualizar" >> "$LOG"
+fi
+
+# --- toque: no binario v9 o toque ja gira 180 graus junto com a tela automaticamente ---
+# Usamos export para garantir que a variavel chegue ao sonix_player.
+export SONIX_TOUCH_LOG=1
+# Se depois do teste o toque ficar de cabeca para baixo, descomente a linha abaixo (tire o #):
+# export SONIX_TOUCH_ROTATE180=0
+# Se precisar inverter so um eixo ou trocar X/Y:
+# export SONIX_TOUCH_FLIP_X=0
+# export SONIX_TOUCH_FLIP_Y=0
+# export SONIX_TOUCH_SWAP=1
+echo "toque: SONIX_TOUCH_LOG=1 (ajustes manuais disponiveis neste arquivo)" >> "$LOG"
+
+# --- fontes, idiomas e imagens: /usr/resource/sonix -> <cartao>/sonix_test/res ---
+if [ -d "$DIR/res" ]; then
+	mkdir -p /usr/resource 2>/dev/null
+	[ -L /usr/resource/sonix ] && rm -f /usr/resource/sonix
+	[ -e /usr/resource/sonix ] || ln -s "$DIR/res" /usr/resource/sonix
+	echo "recursos: /usr/resource/sonix -> $(readlink /usr/resource/sonix)" >> "$LOG"
+else
+	echo "AVISO: nao achei $DIR/res (fontes e idiomas)" >> "$LOG"
+fi
+
+# --- coleta somente-leitura de informacoes de audio, botoes, LEDs e bateria (aos 15 s) ---
+hw_dump() {
+	F=$DIR/hw_info.txt
+	{
+		echo "=== hw_info $(date) ==="
+		echo "--- uname ---"; uname -a 2>&1
+		echo "--- /proc/mtd ---"; cat /proc/mtd 2>&1
+		echo "--- /proc/asound/cards ---"; cat /proc/asound/cards 2>&1
+		echo "--- /proc/asound/pcm ---"; cat /proc/asound/pcm 2>&1
+		echo "--- aplay -l ---"; (command -v aplay >/dev/null && aplay -l 2>&1) || echo "(sem aplay)"
+		echo "--- amixer controls ---"; (command -v amixer >/dev/null && amixer controls 2>&1) || echo "(sem amixer)"
+		echo "--- amixer contents ---"; (command -v amixer >/dev/null && amixer contents 2>&1) || echo "(sem amixer)"
+		echo "--- /proc/bus/input/devices ---"; cat /proc/bus/input/devices 2>&1
+		echo "--- /sys/class/power_supply ---"
+		for d in /sys/class/power_supply/*; do
+			[ -e "$d" ] || continue
+			echo "[$d] type=$(cat $d/type 2>/dev/null) cap=$(cat $d/capacity 2>/dev/null) status=$(cat $d/status 2>/dev/null) online=$(cat $d/online 2>/dev/null)"
+		done
+		echo "--- /sys/class/leds ---"; ls -l /sys/class/leds 2>&1
+		echo "--- /sys/class/backlight ---"; ls -l /sys/class/backlight 2>&1
+		echo "--- /sys/class/net ---"; ls -l /sys/class/net 2>&1
+	} > "$F" 2>&1
+	sync
+}
+( sleep 15; hw_dump ) &
+
+# --- inspeciona o que cada thread esta fazendo aos 50 s ---
+insp() {
+	P=$(pidof sonix_player | awk '{print $1}')
+	F=$DIR/inspect_$1s.txt
+	{
+		echo "pid=$P  $(date)"
+		echo "--- arquivos abertos"; ls -l /proc/$P/fd 2>&1
+		echo "--- threads: tid nome estado wchan syscall"
+		for t in /proc/$P/task/*; do
+			echo "$(basename $t) $(cat $t/comm 2>/dev/null) $(awk '{print $3}' $t/stat 2>/dev/null) wchan=$(cat $t/wchan 2>/dev/null) sys=$(cat $t/syscall 2>/dev/null)"
+		done
+		echo "--- status"; grep -E 'State|Threads|VmSize|VmRSS' /proc/$P/status
+		echo "--- loadavg"; cat /proc/loadavg
+	} > $F 2>&1
+	sync
+}
+( sleep 50; insp 50 ) &
