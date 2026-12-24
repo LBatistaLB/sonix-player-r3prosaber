@@ -15,7 +15,7 @@
 #include <unistd.h>
 
 // See bootlogo.h for the marker and where it is read.
-#define MTD_DEVICE "/dev/mtd5"
+#define MTD_DEVICE "/dev/mtd5-off"
 #define MARKER_OFFSET "0x20000"
 #define MARKER_LENGTH 13 // "theme:T,aA,cC"
 #define ACCENT_COUNT 6

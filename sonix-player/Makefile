@@ -154,7 +154,7 @@ HOST_LDFLAGS = $(shell sdl2-config --libs) -lpthread -lm -ldl -lasound $(shell p
 			   $(shell pkg-config --libs opusfile wavpack)
 #
 # --gc-sections: the other half of -ffunction-sections (see TARGET_CFLAGS).
-TARGET_LDFLAGS = $(FREETYPE_PREFIX)/lib/libfreetype.a $(AUDIO_LIBS) -lpthread -lm -ldl -lasound \
+TARGET_LDFLAGS = $(FREETYPE_PREFIX)/lib/libfreetype.a $(AUDIO_LIBS) -lpthread -lm -ldl -lasound -lrt \
 				 $(GB_LDFLAGS) -Wl,--gc-sections
 
 # FreeType for the target, built static: the rootfs has no libfreetype.so. The
@@ -200,7 +200,7 @@ OPUSFILE_SRC = $(CURDIR)/opusfile-$(OPUSFILE_VER)
 OPUSFILE_LIB = $(AUDIO_PREFIX)/lib/libopusfile.a
 
 WAVPACK_VER = 5.6.0
-WAVPACK_TARBALL = wavpack-$(WAVPACK_VER).tar.bz2
+WAVPACK_TARBALL = wavpack-$(WAVPACK_VER).tar.xz
 WAVPACK_URL = https://www.wavpack.com/$(WAVPACK_TARBALL)
 WAVPACK_URL_MIRROR = https://github.com/dbry/WavPack/releases/download/$(WAVPACK_VER)/$(WAVPACK_TARBALL)
 WAVPACK_SRC = $(CURDIR)/wavpack-$(WAVPACK_VER)

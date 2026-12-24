@@ -46,8 +46,8 @@ bool chargescreen_mark(int mark) {
 
 #define FB_DEV "/dev/fb0"
 #define BLANK_NODE "/sys/class/graphics/fb0/blank"
-#define BACKLIGHT_NODE "/sys/class/backlight/backlight_pwm0/brightness"
-#define BACKLIGHT_MAX_NODE "/sys/class/backlight/backlight_pwm0/max_brightness"
+#define BACKLIGHT_NODE "/sys/class/backlight/pwm-backlight.0/brightness"
+#define BACKLIGHT_MAX_NODE "/sys/class/backlight/pwm-backlight.0/max_brightness"
 #define SUPPLY_DIR "/sys/class/power_supply"
 
 // The R3 Pro II's RGB LED takes a pattern; the R1 has a red and a blue LED of
@@ -57,7 +57,7 @@ bool chargescreen_mark(int mark) {
 #define LED_BLUE_NODE "/sys/class/leds/blue/brightness"
 
 // The power key's device, by the name its driver registers.
-#define KEYS_NAME "md-gpio-keys"
+#define KEYS_NAME "gpio-keys"
 #define KEYS_FALLBACK "/dev/input/event0"
 
 #define SHOWN_MS 10000		 // how long the battery stays lit

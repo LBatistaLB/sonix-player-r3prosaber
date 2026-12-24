@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 #include <ucontext.h>
 #include <sys/stat.h>
@@ -1018,6 +1019,15 @@ static void tap_guard_cb(lv_event_t *e) {
 	int32_t dx = p.x - press_at.x;
 	int32_t dy = p.y - press_at.y;
 	if (dx * dx + dy * dy > TAP_SLOP_PX * TAP_SLOP_PX) {
+		const char *tl = getenv("SONIX_TOUCH_LOG");
+		if (tl && tl[0] != '\0' && tl[0] != '0') {
+			static int guard_logs;
+			if (guard_logs < 40) {
+				guard_logs++;
+				printf("touch: tap_guard dropped click press=(%d,%d) cur=(%d,%d) dx=%d dy=%d\n",
+					   (int)press_at.x, (int)press_at.y, (int)p.x, (int)p.y, (int)dx, (int)dy);
+			}
+		}
 		lv_indev_stop_processing(indev);
 	}
 }
@@ -1576,6 +1586,8 @@ uint16_t *display_capture_frame(int *out_w, int *out_h) {
 // not have, and the SIGSEGV parks the process with the panel dark.
 // ---------------------------------------------------------------------------
 
+static bool custom_disp_active;
+
 void display_wake_begin(lv_display_t *disp) {
 	if (fb_fd >= 0) {
 		fb_var.activate = FB_ACTIVATE_NOW | FB_ACTIVATE_FORCE;
@@ -1587,14 +1599,18 @@ void display_wake_begin(lv_display_t *disp) {
 		}
 		return;
 	}
-	lv_linux_fbdev_set_force_refresh(disp, true);
+	if (!custom_disp_active) {
+		lv_linux_fbdev_set_force_refresh(disp, true);
+	}
 }
 
 void display_wake_end(lv_display_t *disp) {
 	if (fb_fd >= 0) {
 		return; // the wake repaint's own flush pans to the freshly drawn page
 	}
-	lv_linux_fbdev_set_force_refresh(disp, false);
+	if (!custom_disp_active) {
+		lv_linux_fbdev_set_force_refresh(disp, false);
+	}
 }
 
 // Frees the RAM pages once the refresh that may still be reading them is
@@ -1739,19 +1755,356 @@ static bool find_touch_node(char *out, size_t out_size) {
 	return false;
 }
 
+// ---------------------------------------------------------------------------
+// HiBy R3 Pro Saber display and touch adaptation
+//
+// The panel is 360x480, 32 bpp, mounted upside down, and only latches a new
+// frame when the driver receives FBIOPAN_DISPLAY. Two env-controlled modes:
+//   SONIX_ROTATE180=1        rotate 180 degrees
+//   SONIX_LOGICAL=480x640    render at logical size and downscale bilinearly
+//                            (with optional 180 degree rotation in the blit)
+//
+// Touch calibration reads the real EVIOCGABS ranges (checking ABS_X/Y first,
+// then ABS_MT_POSITION_X/Y because LVGL's lv_evdev only queries ABS_X/Y).
+// When rotation is active the touch coordinates are flipped 180 degrees by
+// default, and can be tuned via env without recompiling:
+//   SONIX_TOUCH_ROTATE180=0|1
+//   SONIX_TOUCH_FLIP_X=0|1
+//   SONIX_TOUCH_FLIP_Y=0|1
+//   SONIX_TOUCH_SWAP=0|1
+//   SONIX_TOUCH_LOG=1
+// ---------------------------------------------------------------------------
+static int pan_fd = -1;
+static struct fb_var_screeninfo pan_var;
+static bool pan_dirty;
+static lv_display_t *pan_disp;
+static bool soft_rot;
+
+static void pan_flush_cb(lv_event_t *e) {
+	(void)e;
+	pan_dirty = true;
+}
+
+static void pan_refr_cb(lv_event_t *e) {
+	(void)e;
+	if (pan_fd < 0 || !pan_dirty) {
+		return;
+	}
+	pan_dirty = false;
+	pan_var.yoffset = 0;
+	ioctl(pan_fd, FBIOPAN_DISPLAY, &pan_var);
+}
+
+static void pan_init(lv_display_t *disp) {
+	pan_disp = disp;
+	if (getenv("SONIX_ROTATE180")) {
+		lv_display_set_rotation(disp, LV_DISPLAY_ROTATION_180);
+		soft_rot = true;
+		printf("fb: software rotation 180 on\n");
+	}
+	pan_fd = open("/dev/fb0", O_RDWR);
+	if (pan_fd < 0) {
+		perror("fb: pan: /dev/fb0");
+		return;
+	}
+	if (ioctl(pan_fd, FBIOGET_VSCREENINFO, &pan_var) < 0) {
+		perror("fb: pan: FBIOGET_VSCREENINFO");
+		close(pan_fd);
+		pan_fd = -1;
+		return;
+	}
+	pan_var.yoffset = 0;
+	if (ioctl(pan_fd, FBIOPAN_DISPLAY, &pan_var) < 0) {
+		perror("fb: pan: FBIOPAN_DISPLAY");
+	}
+	lv_display_add_event_cb(disp, pan_flush_cb, LV_EVENT_FLUSH_FINISH, NULL);
+	lv_display_add_event_cb(disp, pan_refr_cb, LV_EVENT_REFR_READY, NULL);
+	printf("fb: plain driver, panning after every refresh\n");
+}
+
+static int sc_fd = -1;
+static uint8_t *sc_fb;
+static size_t sc_fb_len;
+static uint32_t sc_fbw, sc_fbh, sc_fbstride;
+static int32_t sc_lw, sc_lh;
+static uint32_t sc_lstride;
+static bool sc_rot;
+static struct fb_var_screeninfo sc_var;
+static uint16_t *sc_x0, *sc_x1, *sc_y0, *sc_y1;
+static uint16_t *sc_xf, *sc_yf; // fixed-point weights in 0..256
+
+static void sc_axis(uint16_t *i0, uint16_t *i1, uint16_t *f, uint32_t dst_n, int32_t src_n) {
+	for (uint32_t d = 0; d < dst_n; d++) {
+		double s = ((double)d + 0.5) * (double)src_n / (double)dst_n - 0.5;
+		if (s < 0.0) {
+			s = 0.0;
+		}
+		int32_t a = (int32_t)s;
+		if (a > src_n - 1) {
+			a = src_n - 1;
+		}
+		int32_t b = (a + 1 < src_n) ? a + 1 : src_n - 1;
+		int32_t w = (int32_t)((s - (double)a) * 256.0 + 0.5);
+		if (w < 0) {
+			w = 0;
+		} else if (w > 256) {
+			w = 256;
+		}
+		i0[d] = (uint16_t)a;
+		i1[d] = (uint16_t)b;
+		f[d] = (uint16_t)w;
+	}
+}
+
+// Fixed-point bilinear downscale with zero divisions in the pixel loop and a
+// single 32-bit write per destination pixel to uncached framebuffer memory.
+static void sc_blit(const uint8_t *src, uint32_t sstride, int32_t lw, int32_t lh, uint8_t *dst, uint32_t dstride,
+					uint32_t fbw, uint32_t fbh, bool rot, const uint16_t *x0, const uint16_t *x1, const uint16_t *xf,
+					const uint16_t *y0, const uint16_t *y1, const uint16_t *yf, int32_t ax1, int32_t ay1, int32_t ax2,
+					int32_t ay2) {
+	int32_t dx0 = (int32_t)(((int64_t)ax1 * (int64_t)fbw) / lw) - 1;
+	int32_t dx1 = (int32_t)(((int64_t)(ax2 + 1) * (int64_t)fbw + lw - 1) / lw) + 1;
+	int32_t dy0 = (int32_t)(((int64_t)ay1 * (int64_t)fbh) / lh) - 1;
+	int32_t dy1 = (int32_t)(((int64_t)(ay2 + 1) * (int64_t)fbh + lh - 1) / lh) + 1;
+	if (dx0 < 0) {
+		dx0 = 0;
+	}
+	if (dy0 < 0) {
+		dy0 = 0;
+	}
+	if (dx1 > (int32_t)fbw - 1) {
+		dx1 = (int32_t)fbw - 1;
+	}
+	if (dy1 > (int32_t)fbh - 1) {
+		dy1 = (int32_t)fbh - 1;
+	}
+	for (int32_t dy = dy0; dy <= dy1; dy++) {
+		const uint8_t *r0 = src + (size_t)y0[dy] * sstride;
+		const uint8_t *r1 = src + (size_t)y1[dy] * sstride;
+		uint32_t wy = yf[dy];
+		uint32_t iy = 256u - wy;
+		uint8_t *drow = dst + (size_t)(rot ? (int32_t)fbh - 1 - dy : dy) * dstride;
+		for (int32_t dx = dx0; dx <= dx1; dx++) {
+			uint32_t wx = xf[dx];
+			uint32_t ix = 256u - wx;
+			const uint8_t *a = r0 + (size_t)x0[dx] * 4;
+			const uint8_t *b = r0 + (size_t)x1[dx] * 4;
+			const uint8_t *c = r1 + (size_t)x0[dx] * 4;
+			const uint8_t *d = r1 + (size_t)x1[dx] * 4;
+			uint32_t t0 = (uint32_t)a[0] * ix + (uint32_t)b[0] * wx;
+			uint32_t b0 = (uint32_t)c[0] * ix + (uint32_t)d[0] * wx;
+			uint32_t t1 = (uint32_t)a[1] * ix + (uint32_t)b[1] * wx;
+			uint32_t b1 = (uint32_t)c[1] * ix + (uint32_t)d[1] * wx;
+			uint32_t t2 = (uint32_t)a[2] * ix + (uint32_t)b[2] * wx;
+			uint32_t b2 = (uint32_t)c[2] * ix + (uint32_t)d[2] * wx;
+			uint32_t p0 = (t0 * iy + b0 * wy + 32768u) >> 16;
+			uint32_t p1 = (t1 * iy + b1 * wy + 32768u) >> 16;
+			uint32_t p2 = (t2 * iy + b2 * wy + 32768u) >> 16;
+			uint32_t *o = (uint32_t *)(drow + (size_t)(rot ? (int32_t)fbw - 1 - dx : dx) * 4);
+			*o = 0xFF000000u | (p2 << 16) | (p1 << 8) | p0;
+		}
+	}
+}
+
+static void sc_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map) {
+	if (sc_fb) {
+		sc_blit(px_map, sc_lstride, sc_lw, sc_lh, sc_fb, sc_fbstride, sc_fbw, sc_fbh, sc_rot, sc_x0, sc_x1, sc_xf,
+				sc_y0, sc_y1, sc_yf, area->x1, area->y1, area->x2, area->y2);
+		if (lv_display_flush_is_last(disp)) {
+			sc_var.yoffset = 0;
+			ioctl(sc_fd, FBIOPAN_DISPLAY, &sc_var);
+		}
+	}
+	lv_display_flush_ready(disp);
+}
+
+static lv_display_t *scale_display_create(void) {
+	const char *env = getenv("SONIX_LOGICAL");
+	int lw = 0, lh = 0;
+	if (!env || sscanf(env, "%dx%d", &lw, &lh) != 2 || lw < 320 || lh < 480 || lw > 4096 || lh > 4096) {
+		return NULL;
+	}
+	sc_fd = open("/dev/fb0", O_RDWR);
+	if (sc_fd < 0) {
+		perror("fb: scale: /dev/fb0");
+		return NULL;
+	}
+	struct fb_fix_screeninfo fix;
+	if (ioctl(sc_fd, FBIOGET_VSCREENINFO, &sc_var) < 0 || ioctl(sc_fd, FBIOGET_FSCREENINFO, &fix) < 0 ||
+		sc_var.bits_per_pixel != 32 || sc_var.xres == 0 || sc_var.yres == 0) {
+		fprintf(stderr, "fb: scale: unsupported framebuffer\n");
+		close(sc_fd);
+		sc_fd = -1;
+		return NULL;
+	}
+	sc_fbw = sc_var.xres;
+	sc_fbh = sc_var.yres;
+	sc_fbstride = fix.line_length;
+	sc_fb_len = fix.smem_len;
+	void *m = mmap(NULL, sc_fb_len, PROT_READ | PROT_WRITE, MAP_SHARED, sc_fd, 0);
+	if (m == MAP_FAILED) {
+		perror("fb: scale: mmap");
+		close(sc_fd);
+		sc_fd = -1;
+		return NULL;
+	}
+	sc_fb = (uint8_t *)m;
+	sc_lw = lw;
+	sc_lh = lh;
+	sc_lstride = lv_draw_buf_width_to_stride((uint32_t)lw, LV_COLOR_FORMAT_XRGB8888);
+	size_t bufsz = (size_t)sc_lstride * (size_t)lh;
+	void *buf = NULL;
+	if (posix_memalign(&buf, 64, bufsz) != 0) {
+		fprintf(stderr, "fb: scale: out of memory for the %dx%d buffer\n", lw, lh);
+		munmap(sc_fb, sc_fb_len);
+		sc_fb = NULL;
+		close(sc_fd);
+		sc_fd = -1;
+		return NULL;
+	}
+	memset(buf, 0, bufsz);
+	sc_x0 = malloc(sc_fbw * sizeof(uint16_t));
+	sc_x1 = malloc(sc_fbw * sizeof(uint16_t));
+	sc_xf = malloc(sc_fbw * sizeof(uint16_t));
+	sc_y0 = malloc(sc_fbh * sizeof(uint16_t));
+	sc_y1 = malloc(sc_fbh * sizeof(uint16_t));
+	sc_yf = malloc(sc_fbh * sizeof(uint16_t));
+	if (!sc_x0 || !sc_x1 || !sc_xf || !sc_y0 || !sc_y1 || !sc_yf) {
+		fprintf(stderr, "fb: scale: out of memory for the tables\n");
+		return NULL;
+	}
+	sc_axis(sc_x0, sc_x1, sc_xf, sc_fbw, lw);
+	sc_axis(sc_y0, sc_y1, sc_yf, sc_fbh, lh);
+	sc_rot = getenv("SONIX_ROTATE180") != NULL;
+	lv_display_t *disp = lv_display_create(lw, lh);
+	if (!disp) {
+		return NULL;
+	}
+	lv_display_set_color_format(disp, LV_COLOR_FORMAT_XRGB8888);
+	lv_display_set_buffers_with_stride(disp, buf, NULL, (uint32_t)bufsz, sc_lstride, LV_DISPLAY_RENDER_MODE_DIRECT);
+	lv_display_set_flush_cb(disp, sc_flush_cb);
+	custom_disp_active = true;
+	sc_var.yoffset = 0;
+	ioctl(sc_fd, FBIOPAN_DISPLAY, &sc_var);
+	printf("fb: scaled display %dx%d -> %ux%u, rotation=%d (fast fixed-point)\n", lw, lh, sc_fbw, sc_fbh,
+		   sc_rot ? 180 : 0);
+	return disp;
+}
+
+static bool env_flag_set(const char *name, int *out) {
+	const char *v = getenv(name);
+	if (!v || !v[0]) {
+		return false;
+	}
+	*out = (strcmp(v, "0") != 0 && strcasecmp(v, "false") != 0 && strcasecmp(v, "no") != 0) ? 1 : 0;
+	return true;
+}
+
+static void r3_touch_log_cb(lv_event_t *e) {
+	static int logged;
+	if (logged >= 120) {
+		return;
+	}
+	lv_event_code_t code = lv_event_get_code(e);
+	if (code != LV_EVENT_PRESSED && code != LV_EVENT_RELEASED && code != LV_EVENT_CLICKED) {
+		return;
+	}
+	lv_indev_t *indev = (lv_indev_t *)lv_event_get_target(e);
+	lv_point_t p = {0, 0};
+	lv_indev_get_point(indev, &p);
+	const char *cname = code == LV_EVENT_PRESSED ? "PRESSED" : (code == LV_EVENT_RELEASED ? "RELEASED" : "CLICKED");
+	logged++;
+	printf("touch: %s at (%d, %d)\n", cname, (int)p.x, (int)p.y);
+}
+
+static void r3_touch_setup(lv_indev_t *touch, const char *node) {
+	if (!touch || !node || !node[0]) {
+		return;
+	}
+	struct input_absinfo ax = {0}, ay = {0}, mx = {0}, my = {0};
+	bool has_ax = false, has_ay = false, has_mx = false, has_my = false;
+	int fd = open(node, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+	if (fd >= 0) {
+		has_ax = ioctl(fd, EVIOCGABS(ABS_X), &ax) == 0;
+		has_ay = ioctl(fd, EVIOCGABS(ABS_Y), &ay) == 0;
+		has_mx = ioctl(fd, EVIOCGABS(ABS_MT_POSITION_X), &mx) == 0;
+		has_my = ioctl(fd, EVIOCGABS(ABS_MT_POSITION_Y), &my) == 0;
+		close(fd);
+	}
+	printf("touch: %s ABS_X=%s[%d..%d] ABS_Y=%s[%d..%d] MT_X=%s[%d..%d] MT_Y=%s[%d..%d]\n", node, has_ax ? "" : "none",
+		   ax.minimum, ax.maximum, has_ay ? "" : "none", ay.minimum, ay.maximum, has_mx ? "" : "none", mx.minimum,
+		   mx.maximum, has_my ? "" : "none", my.minimum, my.maximum);
+
+	int min_x = 0, max_x = 0, min_y = 0, max_y = 0;
+	if (has_ax && ax.maximum > ax.minimum) {
+		min_x = ax.minimum;
+		max_x = ax.maximum;
+	} else if (has_mx && mx.maximum > mx.minimum) {
+		min_x = mx.minimum;
+		max_x = mx.maximum;
+	} else {
+		uint32_t w = sc_fbw > 0 ? sc_fbw : pan_var.xres;
+		max_x = w > 0 ? (int)w - 1 : 359;
+	}
+	if (has_ay && ay.maximum > ay.minimum) {
+		min_y = ay.minimum;
+		max_y = ay.maximum;
+	} else if (has_my && my.maximum > my.minimum) {
+		min_y = my.minimum;
+		max_y = my.maximum;
+	} else {
+		uint32_t h = sc_fbh > 0 ? sc_fbh : pan_var.yres;
+		max_y = h > 0 ? (int)h - 1 : 479;
+	}
+
+	int flip_x = (sc_rot || soft_rot) ? 1 : 0;
+	int flip_y = (sc_rot || soft_rot) ? 1 : 0;
+	int swap = 0;
+	int rot_env = 0;
+	if (env_flag_set("SONIX_TOUCH_ROTATE180", &rot_env)) {
+		flip_x = rot_env;
+		flip_y = rot_env;
+	}
+	env_flag_set("SONIX_TOUCH_FLIP_X", &flip_x);
+	env_flag_set("SONIX_TOUCH_FLIP_Y", &flip_y);
+	env_flag_set("SONIX_TOUCH_SWAP", &swap);
+
+	int cal_min_x = flip_x ? max_x : min_x;
+	int cal_max_x = flip_x ? min_x : max_x;
+	int cal_min_y = flip_y ? max_y : min_y;
+	int cal_max_y = flip_y ? min_y : max_y;
+
+	lv_evdev_set_swap_axes(touch, swap != 0);
+	lv_evdev_set_calibration(touch, cal_min_x, cal_min_y, cal_max_x, cal_max_y);
+	printf("touch: calibrated x=%d..%d y=%d..%d swap=%d flip=(%d,%d) sc_rot=%d soft_rot=%d\n", cal_min_x, cal_max_x,
+		   cal_min_y, cal_max_y, swap, flip_x, flip_y, sc_rot ? 1 : 0, soft_rot ? 1 : 0);
+
+	int log_on = 0;
+	if (env_flag_set("SONIX_TOUCH_LOG", &log_on) && log_on) {
+		lv_indev_add_event_cb(touch, r3_touch_log_cb, LV_EVENT_ALL, NULL);
+		printf("touch: event logging enabled (SONIX_TOUCH_LOG=1)\n");
+	}
+}
+
 static lv_display_t *init_target_display(void) {
 	// Tear-free page flipping when the framebuffer supports it...
 	lv_display_t *disp = try_panned_display();
 
-	// ...and LVGL's plain single-buffer driver when it does not.
+	// ...and the R3 Pro Saber scaled/panned driver (or plain fbdev) when it does not.
 	if (!disp) {
 		fprintf(stderr, "fb: page flipping unavailable, falling back to the plain fbdev driver\n");
-		disp = lv_linux_fbdev_create();
+		disp = scale_display_create();
+		if (!disp) {
+			disp = lv_linux_fbdev_create();
+		}
 		if (!disp) {
 			fprintf(stderr, "Error: Failed to create Linux framebuffer display\n");
 			return NULL;
 		}
-		lv_linux_fbdev_set_file(disp, "/dev/fb0");
+		if (!custom_disp_active) {
+			lv_linux_fbdev_set_file(disp, "/dev/fb0");
+			pan_init(disp);
+		}
 	}
 
 	// The panel as the kernel describes it, not by its number; event1 and then
@@ -1781,6 +2134,9 @@ static lv_display_t *init_target_display(void) {
 	if (touch) {
 		lv_indev_set_display(touch, disp);
 		tune_pointer(touch);
+		if (!fb_display) {
+			r3_touch_setup(touch, fb_touch_node);
+		}
 		fb_touch = touch;
 		printf("Touch screen input driver successfully registered.\n");
 	} else {
@@ -2318,8 +2674,8 @@ int main(int argc, char **argv) {
 		.max_brightness_path = NULL,
 		.blank_path = NULL,
 #else
-		.brightness_path = "/sys/class/backlight/backlight_pwm0/brightness",
-		.max_brightness_path = "/sys/class/backlight/backlight_pwm0/max_brightness",
+		.brightness_path = "/sys/class/backlight/pwm-backlight.0/brightness",
+		.max_brightness_path = "/sys/class/backlight/pwm-backlight.0/max_brightness",
 		// Screen on/off via the framebuffer blank node -- the same mechanism
 		// Rockbox's HiBy port uses. Writing here powers the backlight, panel,
 		// and touch controller together, and is reliably reversible.

@@ -67,6 +67,10 @@ __asm__(".symver log,log@GLIBC_2.0");
 __asm__(".symver exp2,exp2@GLIBC_2.2");
 __asm__(".symver log2,log2@GLIBC_2.2");
 
+// On glibc 2.16 (R3 Pro Saber) clock_gettime lives in librt (GLIBC_2.2),
+// not in libc (GLIBC_2.17).
+__asm__(".symver clock_gettime,clock_gettime@GLIBC_2.2");
+
 #endif
 
 #endif /* GLIBC_COMPAT_H */
